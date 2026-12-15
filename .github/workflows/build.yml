@@ -1,0 +1,52 @@
+name: Build LumiFur iPhone App
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+
+    steps:
+      - name: Download LumiFur
+        uses: actions/checkout@v4
+        with:
+          repository: stef1949/LumiFur
+          ref: '14.0.0'
+          persist-credentials: false
+
+      - name: Check Xcode and project
+        run: |
+          xcodebuild -version
+          xcodebuild -list -project LumiFur.xcodeproj
+
+      - name: Build iPhone application
+        run: |
+          xcodebuild \
+            -project LumiFur.xcodeproj \
+            -scheme LumiFur \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath BuildOutput \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Create IPA file
+        run: |
+          mkdir -p Payload
+          APP=$(find BuildOutput/Build/Products/Release-iphoneos \
+            -maxdepth 1 -name "*.app" -print -quit)
+          test -n "$APP"
+          cp -R "$APP" Payload/
+          zip -qry LumiFur.ipa Payload
+
+      - name: Save IPA download
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumiFur-iPhone
+          path: LumiFur.ipa
+          if-no-files-found: error
