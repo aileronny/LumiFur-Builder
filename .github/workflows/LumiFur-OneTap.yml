@@ -1,0 +1,205 @@
+name: LumiFur One Tap
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Get original LumiFur 14.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: stef1949/LumiFur
+          ref: f90975ac6222b13336493f8a10921f2f2525f789
+          persist-credentials: false
+
+      - name: Add Dashboard button and lighting settings
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+
+          def replace_once(src, old, new):
+              if src.count(old) != 1:
+                  raise SystemExit(f"Expected one match for {old[:64]!r} in LumiFur 14.0.0")
+              return src.replace(old, new)
+
+          # Use the source file inside the checkout instead of the developer's Mac.
+          project = Path("LumiFur.xcodeproj/project.pbxproj")
+          project.write_text(replace_once(project.read_text(),
+              'path = /Users/stephanritchie/Documents/Xcode/LumiFur/LumiFur/ContentView.swift; sourceTree = "<absolute>";',
+              'path = ContentView.swift; sourceTree = "<group>";'))
+
+          app = Path("LumiFur")
+          avm = app / "Connectivity/avm"
+          model = avm / "AccessoryViewModel.swift"
+          lighting = """
+          enum FaceLighting: Hashable {
+              case normal, aurora, solid
+
+              var alternate: FaceLighting { self == .solid ? .aurora : .solid }
+          }
+
+          extension AccessoryConfiguration {
+              var faceLighting: FaceLighting {
+                  get {
+                      if staticColorEnabled { return .solid }
+                      return auroraModeEnabled ? .aurora : .normal
+                  }
+                  set {
+                      auroraModeEnabled = newValue == .aurora
+                      staticColorEnabled = newValue == .solid
+                  }
+              }
+          }
+          """
+          model.write_text(model.read_text() + lighting + """
+          extension AccessoryViewModel {
+              var faceLighting: FaceLighting { currentConfiguration().faceLighting }
+
+              func selectFaceLighting(_ mode: FaceLighting) {
+                  guard isConnected, client.canWriteConfiguration() else {
+                      presentError("Wait for LumiFur to connect, then try again.")
+                      return
+                  }
+                  var settings = currentConfiguration()
+                  settings.faceLighting = mode
+                  applyUserConfiguration(settings)
+              }
+          }
+          """)
+
+          dashboard = app / "ContentView.swift"
+          src = dashboard.read_text()
+          old_binding = """    private var auroraModeBinding: Binding<Bool> {
+                  Binding(
+                      get: { bleModel.auroraModeEnabled },
+                      set: { newValue in
+                          bleModel.auroraModeEnabled = newValue
+                          bleModel.writeConfigToCharacteristic()
+                      }
+                  )
+              }"""
+          src = replace_once(src, old_binding, "")
+          src = replace_once(src, """            OptionConfig(
+                          title: "Aurora Mode",
+                          binding: auroraModeBinding,
+                          type: .auroraMode
+                      ),
+          """, "")
+          mark = "                // Custom Message Toggle - handled separately due to unique popover logic"
+          src = replace_once(src, mark, "                FaceLightingButton(bleModel: bleModel)\n" + mark)
+          anchor = "                                ToolbarItem(placement: .navigationBarLeading) {"
+          src = replace_once(src, anchor, """                                ToolbarItem(placement: .principal) {
+                                              FaceLightingButton(bleModel: bleModel)
+                                          }
+          """ + anchor)
+          dashboard.write_text(src + """
+          private struct FaceLightingButton: View {
+              @ObservedObject var bleModel: AccessoryViewModel
+
+              var body: some View {
+                  let target = bleModel.faceLighting.alternate
+                  Button {
+                      bleModel.selectFaceLighting(target)
+                  } label: {
+                      Text(target == .aurora ? "Use Aurora" : "Use Static")
+                          .font(.subheadline.weight(.semibold))
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.75)
+                          .padding(.horizontal, 10)
+                          .frame(minHeight: 32)
+                          .background(Color.accentColor.opacity(0.15), in: Capsule())
+                          .frame(minHeight: 44)
+                          .contentShape(Rectangle())
+                  }
+                  .buttonStyle(.plain)
+                  .foregroundStyle(Color.accentColor)
+                  .disabled(!bleModel.isConnected)
+                  .accessibilityHint("Switches the face lighting without changing the expression")
+              }
+          }
+          """)
+
+          settings = app / "SettingsPage/SettingsView.swift"
+          src = replace_once(settings.read_text(), old_binding, """    private var lightingSelection: Binding<FaceLighting> {
+                  Binding(
+                      get: { bleModel.faceLighting },
+                      set: { bleModel.selectFaceLighting($0) }
+                  )
+              }""")
+          start = src.index("            Toggle(isOn: auroraModeBinding)")
+          end = src.index("            .disabled(!bleModel.isConnected)", start)
+          settings.write_text(src[:start] + """            Picker("Face lighting", selection: lightingSelection) {
+                          Text("Normal").tag(FaceLighting.normal)
+                          Text("Aurora").tag(FaceLighting.aurora)
+                          Text("Static").tag(FaceLighting.solid)
+                      }
+                      .pickerStyle(.segmented)
+          """ + src[end:])
+
+          # Exercise the same switching code and BLE encoder as the app before building.
+          shared = (app / "SharedViews/SharedKeys.swift").read_text()
+          i = shared.index("struct AccessoryConfiguration:")
+          config = shared[i:shared.index("\n}", i)+2]
+          encoder = (avm / "AccessoryCommandEncoder.swift").read_text()
+          Path("LightingCheck.swift").write_text(encoder + "\n" + config + "\n" + lighting + """
+          for mask in 0..<64 {
+              var c = AccessoryConfiguration(
+                  autoBrightness: (mask & 1) != 0, accelerometerEnabled: (mask & 2) != 0,
+                  sleepModeEnabled: (mask & 4) != 0, auroraModeEnabled: (mask & 8) != 0,
+                  staticColorEnabled: (mask & 16) != 0, mouthBrightnessOverrideEnabled: (mask & 32) != 0)
+              let old = AccessoryCommandEncoder.accessorySettingsPayload(c)
+              for _ in 0..<2 {
+                  let wasStatic = c.staticColorEnabled
+                  c.faceLighting = c.faceLighting.alternate
+                  let bytes = AccessoryCommandEncoder.accessorySettingsPayload(c)
+                  precondition(bytes.count == 6)
+                  precondition(bytes[3] == (wasStatic ? 1 : 0) && bytes[4] == (wasStatic ? 0 : 1))
+                  for i in [0, 1, 2, 5] { precondition(bytes[i] == old[i]) }
+              }
+              c.faceLighting = .normal
+              precondition(!c.staticColorEnabled && !c.auroraModeEnabled)
+          }
+          print("Lighting checks passed")
+          """)
+
+      - name: Check the switch and build for iPhone
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun swift LightingCheck.swift
+          xcodebuild -project LumiFur.xcodeproj -scheme LumiFur \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/LumiBuild" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package unsigned iPhone app
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/LumiBuild/Build/Products/Release-iphoneos/LumiFur.app"
+          test -s "$APP/LumiFur"
+          mkdir -p Payload
+          ditto "$APP" Payload/LumiFur.app
+          # The iPhone-only package does not require separate signing for extensions.
+          rm -rf Payload/LumiFur.app/PlugIns Payload/LumiFur.app/Watch
+          cp LICENSE Payload/LumiFur.app/LumiFur-LICENSE.txt
+          zip -qry LumiFur-OneTap.ipa Payload
+          unzip -tq LumiFur-OneTap.ipa
+          git diff -- LumiFur LumiFur.xcodeproj > OneTap.patch
+
+      - name: Save app and source changes
+        uses: actions/upload-artifact@v7
+        with:
+          name: LumiFur-OneTap
+          path: |
+            LumiFur-OneTap.ipa
+            OneTap.patch
+            LICENSE
+          if-no-files-found: error
+          retention-days: 14
