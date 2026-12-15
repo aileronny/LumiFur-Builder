@@ -18,6 +18,37 @@ jobs:
           ref: '14.0.0'
           persist-credentials: false
 
+      - name: Fix developer file paths
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          project = Path("LumiFur.xcodeproj/project.pbxproj")
+          content = project.read_text()
+
+          old = "/Users/stephanritchie/Documents/Xcode/LumiFur"
+          new = str(Path.cwd())
+
+          print("References found:", content.count(old))
+
+          files = list(Path(".").rglob("ContentView.swift"))
+          for file in files:
+              print("Found:", file)
+
+          expected = Path("LumiFur/ContentView.swift")
+
+          if not expected.exists() and len(files) == 1:
+              content = content.replace(
+                  old + "/LumiFur/ContentView.swift",
+                  str(files[0].resolve())
+              )
+
+          content = content.replace(old, new)
+          project.write_text(content)
+
+          print("File path correction complete.")
+          PY
+
       - name: Check Xcode and project
         run: |
           xcodebuild -version
