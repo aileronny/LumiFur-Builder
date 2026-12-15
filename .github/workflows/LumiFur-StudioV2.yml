@@ -1,0 +1,1276 @@
+name: LumiFur Studio
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Get original LumiFur 14.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: stef1949/LumiFur
+          ref: f90975ac6222b13336493f8a10921f2f2525f789
+          persist-credentials: false
+
+      - name: Add Colors and Clips plus the Dashboard switch
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+
+          def replace_once(src, old, new):
+              if src.count(old) != 1:
+                  raise SystemExit(f"Expected one match for {old[:64]!r} in LumiFur 14.0.0")
+              return src.replace(old, new)
+
+          # Use the source file inside the checkout instead of the developer's Mac.
+          project = Path("LumiFur.xcodeproj/project.pbxproj")
+          project.write_text(replace_once(project.read_text(),
+              'path = /Users/stephanritchie/Documents/Xcode/LumiFur/LumiFur/ContentView.swift; sourceTree = "<absolute>";',
+              'path = ContentView.swift; sourceTree = "<group>";'))
+
+          app = Path("LumiFur")
+          avm = app / "Connectivity/avm"
+          model = avm / "AccessoryViewModel.swift"
+          lighting = """
+          enum FaceLighting: Hashable {
+              case normal, aurora, solid
+
+              var alternate: FaceLighting { self == .solid ? .aurora : .solid }
+          }
+
+          extension AccessoryConfiguration {
+              var faceLighting: FaceLighting {
+                  get {
+                      if staticColorEnabled { return .solid }
+                      return auroraModeEnabled ? .aurora : .normal
+                  }
+                  set {
+                      auroraModeEnabled = newValue == .aurora
+                      staticColorEnabled = newValue == .solid
+                  }
+              }
+          }
+          """
+          model.write_text(model.read_text() + lighting + """
+          extension AccessoryViewModel {
+              var faceLighting: FaceLighting { currentConfiguration().faceLighting }
+
+              func selectFaceLighting(_ mode: FaceLighting) {
+                  guard isConnected, client.canWriteConfiguration() else {
+                      presentError("Wait for LumiFur to connect, then try again.")
+                      return
+                  }
+                  var settings = currentConfiguration()
+                  settings.faceLighting = mode
+                  applyUserConfiguration(settings)
+              }
+          }
+          """)
+
+          dashboard = app / "ContentView.swift"
+          src = dashboard.read_text()
+          old_binding = """    private var auroraModeBinding: Binding<Bool> {
+                  Binding(
+                      get: { bleModel.auroraModeEnabled },
+                      set: { newValue in
+                          bleModel.auroraModeEnabled = newValue
+                          bleModel.writeConfigToCharacteristic()
+                      }
+                  )
+              }"""
+          src = replace_once(src, old_binding, "")
+          src = replace_once(src, """            OptionConfig(
+                          title: "Aurora Mode",
+                          binding: auroraModeBinding,
+                          type: .auroraMode
+                      ),
+          """, "")
+          mark = "                // Custom Message Toggle - handled separately due to unique popover logic"
+          src = replace_once(src, mark, "                FaceLightingButton(bleModel: bleModel)\n" + mark)
+          anchor = "                                ToolbarItem(placement: .navigationBarLeading) {"
+          src = replace_once(src, anchor, """                                ToolbarItem(placement: .principal) {
+                                              FaceLightingButton(bleModel: bleModel)
+                                          }
+          """ + anchor)
+          dashboard.write_text(src + """
+          private struct FaceLightingButton: View {
+              @ObservedObject var bleModel: AccessoryViewModel
+
+              var body: some View {
+                  let target = bleModel.faceLighting.alternate
+                  Button {
+                      bleModel.selectFaceLighting(target)
+                  } label: {
+                      Text(target == .aurora ? "Use Aurora" : "Use Static")
+                          .font(.subheadline.weight(.semibold))
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.75)
+                          .padding(.horizontal, 10)
+                          .frame(minHeight: 32)
+                          .background(Color.accentColor.opacity(0.15), in: Capsule())
+                          .frame(minHeight: 44)
+                          .contentShape(Rectangle())
+                  }
+                  .buttonStyle(.plain)
+                  .foregroundStyle(Color.accentColor)
+                  .disabled(!bleModel.isConnected)
+                  .accessibilityHint("Switches the face lighting without changing the expression")
+              }
+          }
+          """)
+
+          settings = app / "SettingsPage/SettingsView.swift"
+          src = replace_once(settings.read_text(), old_binding, """    private var lightingSelection: Binding<FaceLighting> {
+                  Binding(
+                      get: { bleModel.faceLighting },
+                      set: { bleModel.selectFaceLighting($0) }
+                  )
+              }""")
+          start = src.index("            Toggle(isOn: auroraModeBinding)")
+          end = src.index("            .disabled(!bleModel.isConnected)", start)
+          settings.write_text(src[:start] + """            Picker("Face lighting", selection: lightingSelection) {
+                          Text("Normal").tag(FaceLighting.normal)
+                          Text("Aurora").tag(FaceLighting.aurora)
+                          Text("Static").tag(FaceLighting.solid)
+                      }
+                      .pickerStyle(.segmented)
+          """ + src[end:])
+
+          # Exercise the same switching code and BLE encoder as the app before building.
+          shared = (app / "SharedViews/SharedKeys.swift").read_text()
+          i = shared.index("struct AccessoryConfiguration:")
+          config = shared[i:shared.index("\n}", i)+2]
+          encoder = (avm / "AccessoryCommandEncoder.swift").read_text()
+          Path("LightingCheck.swift").write_text(encoder + "\n" + config + "\n" + lighting + """
+          for mask in 0..<64 {
+              var c = AccessoryConfiguration(
+                  autoBrightness: (mask & 1) != 0, accelerometerEnabled: (mask & 2) != 0,
+                  sleepModeEnabled: (mask & 4) != 0, auroraModeEnabled: (mask & 8) != 0,
+                  staticColorEnabled: (mask & 16) != 0, mouthBrightnessOverrideEnabled: (mask & 32) != 0)
+              let old = AccessoryCommandEncoder.accessorySettingsPayload(c)
+              for _ in 0..<2 {
+                  let wasStatic = c.staticColorEnabled
+                  c.faceLighting = c.faceLighting.alternate
+                  let bytes = AccessoryCommandEncoder.accessorySettingsPayload(c)
+                  precondition(bytes.count == 6)
+                  precondition(bytes[3] == (wasStatic ? 1 : 0) && bytes[4] == (wasStatic ? 0 : 1))
+                  for i in [0, 1, 2, 5] { precondition(bytes[i] == old[i]) }
+              }
+              c.faceLighting = .normal
+              precondition(!c.staticColorEnabled && !c.auroraModeEnabled)
+          }
+          print("Lighting checks passed")
+          """)
+
+          MODEL_CODE = r'''
+          struct StudioIssue: LocalizedError {
+              let detail: String
+              init(_ detail: String) { self.detail = detail }
+              var errorDescription: String? { detail }
+          }
+
+          struct StudioInfo: Sendable {
+              let sequence: UInt16
+              let errorCode: Int
+              let palette: [UInt8]
+              let options: UInt8
+              let offset: Int
+              init?(_ data: Data) {
+                  let b = Array(data)
+                  guard b.count == 20, b[0] == 0x53, b[1] == 1, b[5] <= 15 else { return nil }
+                  sequence = UInt16(b[2]) | UInt16(b[3]) << 8
+                  errorCode = Int(b[4])
+                  palette = Array(b[5...14])
+                  options = b[15]
+                  offset = b[16...19].reversed().reduce(0) { $0 * 256 + Int($1) }
+              }
+
+              func check() throws {
+                  guard errorCode != 0 else { return }
+                  let messages = ["", "Unsupported clip or palette.", "Finish the firmware update first.",
+                                  "Clip storage is unavailable.", "The controller could not save the data.",
+                                  "Not enough storage. Try a shorter clip.", "Interrupted transfer. Send the clip again.",
+                                  "The file check failed. The previous clip is still selected."]
+                  throw StudioIssue(messages.indices.contains(errorCode) ? messages[errorCode] : "Board rejected this request.")
+              }
+          }
+
+          struct StudioClip: Sendable {
+              let pixels: Data
+              let fps: Int
+              let layout: Int
+              let checksum: UInt32
+              let trimmed: Bool
+              var width: Int { layout == 2 ? 128 : 64 }
+              var frames: Int { pixels.count / (width * 32) }
+              static func little(_ number: UInt32) -> [UInt8] {
+                  (0..<4).map { UInt8(truncatingIfNeeded: number >> ($0 * 8)) }
+              }
+              static func crc(_ pixels: Data) -> UInt32 {
+                  var value = UInt32.max
+                  for byte in pixels {
+                      value ^= UInt32(byte)
+                      for _ in 0..<8 {
+                          value = (value >> 1) ^ ((value & 1) == 0 ? 0 : 0xedb88320)
+                      }
+                  }
+                  return ~value
+              }
+              var header: [UInt8] {
+                  [UInt8(fps), UInt8(layout), UInt8(truncatingIfNeeded: frames), UInt8(frames >> 8)] + Self.little(checksum)
+              }
+          }
+
+          extension AccessoryViewModel {
+              private func resetStudio() {
+                  studioEpoch &+= 1
+                  studioInfo = nil
+                  studioReply = nil
+                  boardHex = nil
+              }
+
+              private func prepareStudio() throws {
+                  guard isConnected, !sendingStudio, client.canWriteConfiguration() else {
+                      throw StudioIssue("Wait for the controller to connect.")
+                  }
+                  switch otaState {
+                  case .preparing, .uploading, .finalizing: throw StudioIssue("Finish the firmware update first.")
+                  default: break
+                  }
+                  sendingStudio = true
+              }
+
+              private func requireSession(_ epoch: Int) throws {
+                  try Task.checkCancellation()
+                  if !isConnected || studioEpoch != epoch { throw StudioIssue("Connection changed. Please retry.") }
+              }
+
+              func applySolidHex(_ hex: String) async throws {
+                  guard boardHex != nil, hex.utf8.count == 6, UInt32(hex, radix: 16) != nil else {
+                      throw StudioIssue("Waiting for the board’s static color.")
+                  }
+                  try prepareStudio()
+                  defer { sendingStudio = false }
+                  let revision = colorRevision
+                  let epoch = studioEpoch
+                  client.sendSolid(hex)
+                  for _ in 0..<250 {
+                      try await Task.sleep(for: .milliseconds(20))
+                      try requireSession(epoch)
+                      if revision != colorRevision && boardHex == hex.uppercased() {
+                          selectFaceLighting(.solid)
+                          return
+                      }
+                  }
+                  throw StudioIssue("No color confirmation. Reconnect and try again.")
+              }
+
+              // Wait for acknowledgement from the board's worker, not just the BLE stack.
+              private func exchangeStudio(_ op: UInt8, _ payload: [UInt8], epoch: Int) async throws -> StudioInfo {
+                  try requireSession(epoch)
+                  guard studioInfo != nil else { throw StudioIssue("Install the Studio firmware and reconnect.") }
+                  studioSeq &+= 1
+                  if studioSeq == 0 { studioSeq = 1 }
+                  let seq = studioSeq
+                  studioReply = nil
+                  client.sendStudio(Data([op, UInt8(truncatingIfNeeded: seq), UInt8(seq >> 8)] + payload))
+                  let end = ContinuousClock.now.advanced(by: .seconds(op == 4 ? 20 : 6))
+                  while ContinuousClock.now < end {
+                      try await Task.sleep(for: .milliseconds(8))
+                      try requireSession(epoch)
+                      if let status = studioReply, status.sequence == seq {
+                          try status.check()
+                          return status
+                      }
+                  }
+                  throw StudioIssue("No confirmation from the board. Reconnect and check the saved settings.")
+              }
+
+              func applyPalette(_ bytes: [UInt8]) async throws {
+                  guard bytes.count == 10 else { throw StudioIssue("Choose three colors.") }
+                  try prepareStudio()
+                  defer { sendingStudio = false }
+                  let reply = try await exchangeStudio(1, bytes, epoch: studioEpoch)
+                  guard reply.palette == bytes else { throw StudioIssue("The palette did not match.") }
+                  selectFaceLighting(.aurora)
+              }
+
+              func uploadStudioClip(_ clip: StudioClip) async throws {
+                  let chunk = client.studioChunkSize()
+                  guard chunk > 0, clip.frames > 0 else { throw StudioIssue("Reconnect before uploading.") }
+                  try prepareStudio()
+                  let epoch = studioEpoch
+                  transferFraction = 0
+                  defer { sendingStudio = false; transferFraction = nil }
+                  do {
+                      _ = try await exchangeStudio(2, clip.header, epoch: epoch)
+                      var cursor = 0
+                      while cursor < clip.pixels.count {
+                          let end = min(cursor + chunk, clip.pixels.count)
+                          let packet = StudioClip.little(UInt32(cursor)) + Array(clip.pixels[cursor..<end])
+                          let reply = try await exchangeStudio(3, packet, epoch: epoch)
+                          guard reply.offset == end else { throw StudioIssue("Unexpected transfer position. Please retry.") }
+                          cursor = end
+                          let progress = Double(cursor) / Double(clip.pixels.count)
+                          if progress - (transferFraction ?? 0) >= 0.005 || cursor == clip.pixels.count { transferFraction = progress }
+                      }
+                      let result = try await exchangeStudio(4, [], epoch: epoch)
+                      guard result.options & 1 == 1 else { throw StudioIssue("The board did not confirm the clip.") }
+                      _ = setView(33)
+                  } catch {
+                      if isConnected && studioEpoch == epoch { client.sendStudio(Data([5,0,0])) }
+                      throw error
+                  }
+              }
+          }
+          '''
+          UI_CODE = r'''
+          import ImageIO
+          import UniformTypeIdentifiers
+          import UIKit
+          @preconcurrency import AVFoundation
+
+          private enum ClipConverter {
+              static func convert(_ url: URL, layout: Int, fps: Int, seconds: Int, crop: Bool) async throws -> StudioClip {
+                  let access = url.startAccessingSecurityScopedResource()
+                  defer { if access { url.stopAccessingSecurityScopedResource() } }
+                  let width = layout == 2 ? 128 : 64
+                  var pixels = Data()
+                  let limit = min(20, max(1, seconds))
+                  let duration: Double
+                  if url.pathExtension.lowercased() == "gif" {
+                      guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+                          throw StudioIssue("Could not read this GIF. Save it locally in Files first.")
+                      }
+                      let count = CGImageSourceGetCount(source)
+                      var ends: [Double] = []
+                      var total = 0.0
+                      for i in 0..<min(count, 3000) {
+                          try Task.checkCancellation()
+                          let props = CGImageSourceCopyPropertiesAtIndex(source, i, nil) as? [CFString:Any]
+                          let gif = props?[kCGImagePropertyGIFDictionary] as? [CFString:Any]
+                          let delay = (gif?[kCGImagePropertyGIFUnclampedDelayTime] as? NSNumber)?.doubleValue
+                              ?? (gif?[kCGImagePropertyGIFDelayTime] as? NSNumber)?.doubleValue ?? 0.1
+                          total += delay.isFinite && delay >= 0.01 ? delay : 0.1
+                          ends.append(total)
+                          if total > Double(limit) { break }
+                      }
+                      guard !ends.isEmpty else { throw StudioIssue("The GIF has no frames.") }
+                      duration = total
+                      var frame = 0
+                      let options: [CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways:true,
+                          kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:512,
+                          kCGImageSourceShouldCache:false]
+                      for i in 0..<Int(ceil(min(total, Double(limit))*Double(fps))) {
+                          try Task.checkCancellation()
+                          while frame+1 < ends.count && ends[frame] <= Double(i)/Double(fps) { frame += 1 }
+                          try autoreleasepool {
+                              guard let image = CGImageSourceCreateThumbnailAtIndex(source, frame, options as CFDictionary)
+                              else { throw StudioIssue("A GIF frame could not be decoded.") }
+                              try append(image, width: width, crop: crop, to: &pixels)
+                          }
+                      }
+                  } else {
+                      let asset = AVURLAsset(url: url)
+                      let time = try await asset.load(.duration)
+                      duration = time.seconds
+                      guard duration.isFinite, duration > 0 else { throw StudioIssue("Choose a playable video file.") }
+                      let decoder = AVAssetImageGenerator(asset: asset)
+                      decoder.appliesPreferredTrackTransform = true
+                      decoder.maximumSize = CGSize(width: 512, height: 512)
+                      decoder.requestedTimeToleranceBefore = CMTime(seconds: 1 / Double(fps), preferredTimescale: 600)
+                      decoder.requestedTimeToleranceAfter = CMTime(seconds: 0.5 / Double(fps), preferredTimescale: 600)
+                      for i in 0..<Int(ceil(min(duration, Double(limit))*Double(fps))) {
+                          try Task.checkCancellation()
+                          try autoreleasepool {
+                              let moment = CMTime(value: CMTimeValue(i), timescale: CMTimeScale(fps))
+                              let image = try decoder.copyCGImage(at: moment, actualTime: nil)
+                              try append(image, width: width, crop: crop, to: &pixels)
+                          }
+                      }
+                  }
+                  guard !pixels.isEmpty, pixels.count <= 819200 else { throw StudioIssue("Try a shorter clip.") }
+                  return StudioClip(pixels: pixels, fps: fps, layout: layout, checksum: StudioClip.crc(pixels),
+                                    trimmed: duration > Double(limit))
+              }
+
+              private static func append(_ image: CGImage, width: Int, crop: Bool, to data: inout Data) throws {
+                  let height = 32
+                  let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+                  guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                            bytesPerRow: width*4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: format)
+                  else { throw StudioIssue("Could not resize the image.") }
+                  let w = CGFloat(width), h = CGFloat(height)
+                  let sx = w/CGFloat(image.width), sy = h/CGFloat(image.height)
+                  let scale = crop ? max(sx,sy) : min(sx,sy)
+                  let dw = CGFloat(image.width)*scale, dh = CGFloat(image.height)*scale
+                  ctx.clear(CGRect(x: 0,y: 0,width: w,height: h))
+                  ctx.interpolationQuality = .high
+                  ctx.draw(image, in: CGRect(x:(w-dw)/2, y:(h-dh)/2, width:dw, height:dh))
+                  guard let base = ctx.data else { throw StudioIssue("No pixels in image.") }
+                  let rgba = base.assumingMemoryBound(to: UInt8.self)
+                  withExtendedLifetime(ctx) {
+                      for i in stride(from: 0, to: width*height*4, by: 4) {
+                          data.append((rgba[i] & 224) | ((rgba[i+1] & 224) >> 3) | (rgba[i+2] >> 6))
+                      }
+                  }
+              }
+          }
+
+          @MainActor
+          struct StudioPage: View {
+              @ObservedObject var model: AccessoryViewModel
+              @State private var solid = Color.green
+              @State private var shades: [Color] = [.indigo,.purple,.pink]
+              @State private var palette = 0
+              @State private var layout = 1
+              @State private var fps = 8
+              @State private var seconds = 5
+              @State private var crop = false
+              @State private var picking = false
+              @State private var clip: StudioClip?
+              @State private var filename = ""
+              @State private var job: Task<Void,Never>?
+              @State private var message = ""
+              @State private var problem = ""
+              @State private var confirming = false
+              @State private var initialColor = false
+              @State private var initialPalette = false
+
+              private let titles = ["Automatic", "Forest", "Lava", "Heat", "Rainbow", "Cloud", "Party",
+                                    "Green", "Blue", "Purple", "Red", "Orange", "Yellow", "Pink", "Cyan", "Custom"]
+              private var busy: Bool { job != nil || model.sendingStudio }
+              private var canStore: Bool { ((model.studioInfo?.options ?? 0) & 2) != 0 }
+              private var saved: Bool { ((model.studioInfo?.options ?? 0) & 1) != 0 }
+              private func rgb(_ color: Color) -> [UInt8] {
+                  var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                  UIColor(color).getRed(&r, green: &g, blue: &b, alpha: &a)
+                  return [r,g,b].map { UInt8((max(0,min(1,$0))*255).rounded()) }
+              }
+              private func color(_ b: [UInt8]) -> Color {
+                  Color(.sRGB,red:Double(b[0])/255,green:Double(b[1])/255,blue:Double(b[2])/255)
+              }
+              private var hex: String { rgb(solid).map { String(format:"%02X",Int($0)) }.joined() }
+              private func loadValues() {
+                  if !initialColor, let value = model.boardHex, let n = UInt32(value,radix:16) {
+                      solid = color([UInt8(n>>16),UInt8(truncatingIfNeeded:n>>8),UInt8(truncatingIfNeeded:n)])
+                      initialColor = true
+                  }
+                  if !initialPalette, let p = model.studioInfo?.palette {
+                      palette = Int(p[0])
+                      shades = [color(Array(p[1...3])),color(Array(p[4...6])),color(Array(p[7...9]))]
+                      initialPalette = true
+                  }
+              }
+              private func perform(_ status: String, _ action: @escaping @MainActor () async throws -> String) {
+                  guard !busy else { return }
+                  message = status
+                  job = Task { @MainActor in
+                      defer { job = nil }
+                      do { message = try await action() }
+                      catch is CancellationError { message = "Canceled" }
+                      catch { message = ""; problem = error.localizedDescription }
+                  }
+              }
+
+              private var staticControls: some View {
+                  Section("Static color") {
+                      ColorPicker("Face color", selection: $solid, supportsOpacity: false)
+                      HStack {
+                          Text("#" + hex).monospaced()
+                          Spacer()
+                          Button("Apply static") {
+                              let value = hex
+                              perform("Saving color…") {
+                                  try await model.applySolidHex(value)
+                                  return "Saved #" + value
+                              }
+                          }
+                          .disabled(model.boardHex == nil)
+                      }
+                      if model.boardHex == nil { Text("Waiting for the controller’s color.").font(.footnote) }
+                  }
+              }
+
+              private var paletteControls: some View {
+                  Section("Aurora") {
+                      Picker("Palette", selection: $palette) {
+                          ForEach(titles.indices, id: \.self) { index in
+                              Text(titles[index]).tag(index)
+                          }
+                      }
+                      if palette == 15 {
+                          LinearGradient(colors: shades + [shades[0]], startPoint: .leading, endPoint: .trailing)
+                              .frame(height: 44).clipShape(RoundedRectangle(cornerRadius: 12))
+                          ForEach(0..<3, id: \.self) { i in
+                              ColorPicker("Color \(i+1)", selection: $shades[i], supportsOpacity: false)
+                          }
+                      }
+                      Text(palette == 0 ? "Changes palettes every 10 seconds." : "Keeps this palette moving across your face.")
+                          .font(.footnote).foregroundStyle(.secondary)
+                      Button("Apply Aurora") {
+                          let packet = [UInt8(palette)] + shades.flatMap { rgb($0) }
+                          perform("Saving palette…") {
+                              try await model.applyPalette(packet)
+                              return "Saved Aurora · " + titles[palette]
+                          }
+                      }
+                  }
+              }
+
+              private var mediaControls: some View {
+                  Section("GIF & video") {
+                      if canStore {
+                          Picker("Panels", selection:$layout) {
+                              Text("Same on both").tag(0)
+                              Text("Mirror second").tag(1)
+                              Text("Span both").tag(2)
+                          }
+                          Toggle("Crop to fill", isOn:$crop)
+                          Picker("Frames per second", selection:$fps) {
+                              ForEach([4,6,8,10],id: \.self) { n in Text(String(n)).tag(n) }
+                          }
+                          Stepper("First \(seconds) seconds", value:$seconds, in:1...20)
+                          Text("Choose a GIF, MP4 or MOV in Files. Longer clips are trimmed. Silent playback loops until you select another face.")
+                              .font(.footnote).foregroundStyle(.secondary)
+                          Button { picking = true } label: { Label("Choose file",systemImage:"folder") }
+                          if let clip {
+                              Text(filename).lineLimit(1)
+                              Text("\(clip.width) × 32 · \(clip.frames) frames · \(clip.pixels.count/1024) KB" + (clip.trimmed ? " · Trimmed" : ""))
+                                  .font(.footnote).foregroundStyle(.secondary)
+                              Button("Upload and play") { confirming = true }
+                          }
+                          if saved {
+                              Button("Play saved clip") { _ = model.setView(33) }
+                          }
+                          if model.selectedView == 33 { Button("Return to smile") { _ = model.setView(5) } }
+                      } else {
+                          Text("Storage is unavailable. Check the FFat mount in the serial monitor.")
+                      }
+                  }
+              }
+
+              var body: some View {
+                  Form {
+                      Group {
+                          staticControls
+                          if model.studioInfo != nil {
+                              paletteControls
+                              mediaControls
+                          } else {
+                              Section("More controls") {
+                                  Text("For Aurora palettes and clip uploads, connect to a board running the Studio firmware.")
+                              }
+                          }
+                      }
+                      .disabled(busy || !model.isConnected)
+                  }
+                  .navigationTitle("Colors & Clips")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .navigationBarBackButtonHidden(busy)
+                  .safeAreaInset(edge:.bottom) {
+                      if !message.isEmpty {
+                          VStack(spacing:8) {
+                              if let progress = model.transferFraction {
+                                  ProgressView(value:progress)
+                                  Text(progress == 1 ? "Checking clip…" : "\(Int(progress*100))% · Keep the app open")
+                              }
+                              HStack {
+                                  Text(message).font(.subheadline)
+                                  Spacer()
+                                  if busy && (model.transferFraction ?? 0) < 1 {
+                                      Button("Cancel") { job?.cancel() }
+                                  }
+                              }
+                          }.padding().background(.regularMaterial)
+                      }
+                  }
+                  .onAppear { loadValues() }
+                  .onChange(of:model.isConnected) { _,connected in
+                      if !connected {
+                          initialPalette = false
+                          initialColor = false
+                          job?.cancel()
+                          message = ""
+                      } else { loadValues() }
+                  }
+                  .onChange(of:model.boardHex) { _,_ in loadValues() }
+                  .onChange(of:model.studioInfo?.palette) { _,_ in loadValues() }
+                  .onChange(of:layout) { _,_ in clip = nil }
+                  .onChange(of:fps) { _,_ in clip = nil }
+                  .onChange(of:seconds) { _,_ in clip = nil }
+                  .onChange(of:crop) { _,_ in clip = nil }
+                  .onDisappear { job?.cancel() }
+                  .fileImporter(isPresented:$picking, allowedContentTypes:[.gif,.movie,.mpeg4Movie,.quickTimeMovie]) { result in
+                      switch result {
+                      case .failure(let error): problem = error.localizedDescription
+                      case .success(let url):
+                          clip = nil
+                          perform("Preparing clip…") {
+                              let newClip = try await ClipConverter.convert(url,layout:layout,fps:fps,seconds:seconds,crop:crop)
+                              try Task.checkCancellation()
+                              clip = newClip
+                              filename = url.lastPathComponent
+                              return "Ready to send"
+                          }
+                      }
+                  }
+                  .confirmationDialog("Upload clip?", isPresented:$confirming, titleVisibility:.visible) {
+                      Button("Upload and play") {
+                          if let clip {
+                              perform("Sending clip…") {
+                                  try await model.uploadStudioClip(clip)
+                                  return "Clip verified and saved"
+                              }
+                          }
+                      }
+                      Button("Cancel",role:.cancel) {}
+                  } message: {
+                      Text("Replaces the previous Studio clip after verification. Keep the app open and the phone close to the board.")
+                  }
+                  .alert("Colors & Clips",isPresented:Binding(get:{ !problem.isEmpty },set:{ if !$0 { problem = "" } })) {
+                      Button("OK") { problem = "" }
+                  } message: { Text(problem) }
+              }
+          }
+          '''
+          # Studio uses optional characteristics. Original firmware still connects.
+          client = avm / "BLEClient.swift"
+          s=client.read_text()
+          def sub(a,b):
+              global s
+              s=replace_once(s,a,b)
+          sub("        case strobeUpdated(StrobeState)", """        case strobeUpdated(StrobeState)
+                  case studioReport(Data)
+                  case solidHex(String)""")
+          sub('        case .strobeUpdated: return "strobeUpdated"', '''        case .strobeUpdated: return "strobeUpdated"
+                  case .studioReport: return "studioReport"
+                  case .solidHex: return "solidHex"''')
+          sub("    case strobeSettings\n}", "    case strobeSettings, faceColor, studio\n}")
+          sub("    static let discoverableCharacteristics:", """    static let faceColor = CBUUID(string: "7f9b8b12-1234-4c55-9b77-a19d55aa0022")
+              static let studio = CBUUID(string: "7f9b8b12-1234-4c55-9b77-a19d55aa0044")
+              static let discoverableCharacteristics:""")
+          sub("        strobeSettings,\n    ]", "        strobeSettings, faceColor, studio,\n    ]")
+          sub("            characteristics[.strobeSettings] = characteristic", """            characteristics[.strobeSettings] = characteristic
+                      if characteristic.properties.contains(.notify) { peripheral.setNotifyValue(true, for: characteristic) }
+                      if characteristic.properties.contains(.read) { peripheral.readValue(for: characteristic) }
+                  case BLEIdentifiers.faceColor, BLEIdentifiers.studio:
+                      let key: AccessoryCharacteristic = characteristic.uuid == BLEIdentifiers.faceColor ? .faceColor : .studio
+                      characteristics[key] = characteristic""")
+          sub("            case BLEIdentifiers.strobeSettings:\n                if let strobe", """            case BLEIdentifiers.faceColor:
+                          if let hex = String(data: data, encoding: .ascii), hex.count == 6, UInt32(hex, radix: 16) != nil {
+                              self.emit(.solidHex(hex.uppercased()))
+                          }
+                      case BLEIdentifiers.studio:
+                          self.emit(.studioReport(data))
+                      case BLEIdentifiers.strobeSettings:
+                          if let strobe""")
+          sub("    func canWriteView()", """    func sendStudio(_ data: Data) {
+                  write(data, to: .studio, type: .withResponse)
+              }
+              func sendSolid(_ hex: String) {
+                  write(Data(hex.utf8), to: .faceColor, type: .withResponse)
+              }
+              func studioChunkSize() -> Int {
+                  syncOnQueue {
+                      guard let p = targetPeripheral else { return 0 }
+                      let limit = min(p.maximumWriteValueLength(for: .withResponse), p.maximumWriteValueLength(for: .withoutResponse))
+                      return max(0, min(limit, 244) - 7)
+                  }
+              }
+
+              func canWriteView()""")
+          client.write_text(s)
+          s=model.read_text()
+          sub("    @Published var staticColorEnabled = false", """    @Published var staticColorEnabled = false
+              @Published private(set) var studioInfo: StudioInfo?
+              @Published private(set) var boardHex: String?
+              @Published private(set) var sendingStudio = false
+              @Published private(set) var transferFraction: Double?
+              private var studioSeq = UInt16.random(in: 1...60000)
+              private var studioReply: StudioInfo?
+              private var studioEpoch = 0
+              private var colorRevision = 0""")
+          sub("        case .disconnected(let disconnection):", """        case .studioReport(let data):
+                      guard let status = StudioInfo(data) else { return }
+                      studioReply = status
+                      if studioInfo?.palette != status.palette || studioInfo?.options != status.options {
+                          studioInfo = status
+                      }
+                  case .solidHex(let hex):
+                      boardHex = hex
+                      colorRevision &+= 1
+                  case .disconnected(let disconnection):
+                      resetStudio()""")
+          sub("        case .connected(let connection):", "        case .connected(let connection):\n            resetStudio()")
+          sub("    func startOTAUpdate(firmwareData: Data) {","""    func startOTAUpdate(firmwareData: Data) {
+                  guard !sendingStudio else { presentError("Finish the transfer first."); return }""")
+          model.write_text(s + MODEL_CODE)
+          s=settings.read_text()
+          sub("                ConfigSection(",'''                Section {
+                              NavigationLink {
+                                  StudioPage(model: bleModel)
+                              } label: {
+                                  Label("Colors & Clips", systemImage: "paintpalette.fill")
+                              }
+                          }
+                          ConfigSection(''')
+          settings.write_text(s + UI_CODE)
+          s=dashboard.read_text()
+          sub("    @State private var showQuickControls = false", "    @State private var showQuickControls = false\n    @State private var showStudioPage = false")
+          anchor2="                                ToolbarItem(placement: .principal) {"
+          sub(anchor2, """                                ToolbarItem(placement: .navigationBarLeading) {
+                                              Button { showStudioPage = true } label: {
+                                                  Image(systemName: "paintbrush.fill")
+                                              }
+                                              .accessibilityLabel("Colors and clips")
+                                              .sheet(isPresented: $showStudioPage) {
+                                                  NavigationStack {
+                                                      StudioPage(model: bleModel)
+                                                          .toolbar {
+                                                              ToolbarItem(placement: .confirmationAction) {
+                                                                  Button("Done") { showStudioPage = false }
+                                                                      .disabled(bleModel.sendingStudio)
+                                                              }
+                                                          }
+                                                  }
+                                                  .interactiveDismissDisabled(bleModel.sendingStudio)
+                                              }
+                                          }
+          """ + anchor2)
+          sub("        .accessibilityHint(\"Switches the face lighting", "        .disabled(bleModel.sendingStudio)\n        .accessibilityHint(\"Switches the face lighting")
+          dashboard.write_text(s)
+
+          # Keep the previous build's mode checks and add Studio wire-format checks.
+          with Path("LightingCheck.swift").open("a") as test:
+              test.write(MODEL_CODE.split("extension AccessoryViewModel")[0])
+              test.write('''
+          precondition(StudioClip.crc(Data("123456789".utf8)) == 0xcbf43926)
+          let sample = StudioClip(pixels: Data(repeating: 0, count: 4096), fps: 8, layout: 1, checksum: 0x12345678, trimmed: false)
+          precondition(sample.header == [8,1,2,0,120,86,52,18])
+          let info = StudioInfo(Data([83,1,52,18,0,9,56,0,145,179,24,255,236,162,255,3,0,16,0,0]))
+          precondition(info?.sequence == 4660 && info?.offset == 4096 && info?.palette.first == 9)
+          precondition(StudioInfo(Data([83,1])) == nil)
+          print("Studio checks passed")
+          ''')
+
+      - name: Check the switch and build for iPhone
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun swift LightingCheck.swift
+          xcodebuild -project LumiFur.xcodeproj -scheme LumiFur \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/LumiBuild" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package unsigned iPhone app
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/LumiBuild/Build/Products/Release-iphoneos/LumiFur.app"
+          test -s "$APP/LumiFur"
+          mkdir -p Payload
+          ditto "$APP" Payload/LumiFur.app
+          # The iPhone-only package does not require separate signing for extensions.
+          rm -rf Payload/LumiFur.app/PlugIns Payload/LumiFur.app/Watch
+          cp LICENSE Payload/LumiFur.app/LumiFur-LICENSE.txt
+          zip -qry LumiFur-Studio.ipa Payload
+          unzip -tq LumiFur-Studio.ipa
+          git diff -- LumiFur LumiFur.xcodeproj > Studio.patch
+
+      - name: Save app and source changes
+        uses: actions/upload-artifact@v7
+        with:
+          name: LumiFur-Studio
+          path: |
+            LumiFur-Studio.ipa
+            Studio.patch
+            LICENSE
+          if-no-files-found: error
+          retention-days: 14
+
+  matrixportal:
+    name: MatrixPortal S3 firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stef1949/LumiFur_Controller
+          ref: 6693e3532ba381e6cffb73bb15c9fe560b636f07
+          persist-credentials: false
+      - name: Apply the Studio controller changes
+        shell: python3 {0}
+        run: |
+          from pathlib import Path
+          r=Path("src")
+          def mod(name,*pairs):
+              p=r/name
+              s=p.read_text()
+              for a,b in pairs:
+                  assert s.count(a)==1,a
+                  s=s.replace(a,b)
+              p.write_text(s)
+          mod('app/main.h',('  TOTAL_VIEWS //','  VIEW_STUDIO_CLIP,\n  TOTAL_VIEWS //'))
+          mod('ble/ble_worker.h',('  OtaPacket\n','  OtaPacket,\n  StudioWrite\n'))
+          mod('app/main.cpp',
+          ('class StaticColorCallbacks :', '#include "Studio.h"\n\nclass StaticColorCallbacks :'),
+          ('  if (FFat.begin(true))','  if (FFat.begin(false))'),
+          ('    if (xQueueReceive(bleWorkQueue, &item, portMAX_DELAY)', '    Studio::expire();\n    if (xQueueReceive(bleWorkQueue, &item, pdMS_TO_TICKS(1000))'),
+          ('    case BleWorkType::OtaPacket:', '    case BleWorkType::StudioWrite:\n      Studio::handle(item);\n      break;\n    case BleWorkType::OtaPacket:'),
+          ('  if (now - lastPaletteChange > paletteInterval)','  if (!Studio::lockedPalette() && now - lastPaletteChange > paletteInterval)'),
+          ('  Serial.println("Strobe Settings Characteristic created");','  Serial.println("Strobe Settings Characteristic created");\n  Studio::begin(pService);'),
+          ('    renderFaceWithPlasma,          // VIEW_ANGRY_FACE','    renderFaceWithPlasma,          // VIEW_ANGRY_FACE\n    Studio::draw,                  // VIEW_STUDIO_CLIP'),
+          ('    previousViewLocal = view;','    if (view == VIEW_STUDIO_CLIP) Studio::restart=true;\n    previousViewLocal = view;'))
+
+          (r/"app/Studio.h").write_text(r'''#pragma once
+          // Included once by main.cpp. All incoming transfers run on the BLE worker.
+          // The display task alone changes currentPalette and draws frames.
+          #include <freertos/semphr.h>
+          namespace Studio {
+          static constexpr char uuid[] = "7f9b8b12-1234-4c55-9b77-a19d55aa0044";
+          static constexpr size_t maxBytes = 819200;
+          static constexpr uint8_t custom = 15;
+          static const char* const slots[] = {"/lfclip0.bin", "/lfclip1.bin"};
+          static uint8_t lighting[10] = {0, 56,0,145, 179,24,255, 236,162,255};
+          static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+          static uint8_t exposed[20] = {};
+          static SemaphoreHandle_t files = nullptr;
+          struct Clip {
+            uint8_t slot, fps, layout, reserved;
+            uint16_t frames;
+            uint16_t signature;
+            size_t stride() const { return layout == 2 ? 4096u : 2048u; }
+            size_t bytes() const { return stride()*frames; }
+            bool valid() const {
+              return signature == 0x534C && slot < 2 && fps >= 1 && fps <= 12 &&
+                layout <= 2 && frames && frames <= 20*fps && bytes() <= maxBytes;
+            }
+          };
+          static Clip current{}, incoming{};
+          static File staging;
+          static uint32_t received=0, expectedCRC=0, lastPacket=0;
+          static uint32_t read32(const uint8_t *p) {
+            return p[0] | (uint32_t(p[1])<<8) | (uint32_t(p[2])<<16) | (uint32_t(p[3])<<24);
+          }
+          static uint32_t crcUpdate(uint32_t v, const uint8_t *p, size_t n) {
+            while(n--) {
+              v ^= *p++;
+              for (unsigned i=0;i<8;i++) v=(v>>1)^((v&1)?0xedb88320u:0u);
+            }
+            return v;
+          }
+          static void publish(NimBLECharacteristic* c, uint16_t seq, uint8_t error) {
+            uint8_t s[20] = {0x53,1,uint8_t(seq),uint8_t(seq>>8),error};
+            memcpy(s+5,lighting,sizeof lighting);
+            s[15]=(current.valid()?1:0) | ((files && gVideoStorageReady)?2:0);
+            for(unsigned i=0;i<4;i++) s[16+i]=uint8_t(received>>(8*i));
+            portENTER_CRITICAL(&mux);
+            memcpy(exposed,s,sizeof s);
+            portEXIT_CRITICAL(&mux);
+            if (c) { c->setValue(s,sizeof s); c->notify(); }
+          }
+          class Callbacks final : public NimBLECharacteristicCallbacks {
+            void onRead(NimBLECharacteristic* c,NimBLEConnInfo&) override {
+              uint8_t s[20];
+              portENTER_CRITICAL(&mux);
+              memcpy(s,exposed,sizeof s);
+              portEXIT_CRITICAL(&mux);
+              c->setValue(s,sizeof s);
+            }
+            void onWrite(NimBLECharacteristic* c,NimBLEConnInfo&) override {
+              const auto &v=c->getValue();
+              if(v.size()>=3 && v.size()<=512) bleQueuePayload(BleWorkType::StudioWrite,c,v.data(),v.size());
+            }
+          };
+          static Callbacks callbacks;
+          static void begin(NimBLEService* service) {
+            files=xSemaphoreCreateMutex();
+            auto &prefs=getPrefs();
+            uint8_t saved[10];
+            if(prefs.getBytesLength("lfPalette")==10 && prefs.getBytes("lfPalette",saved,10)==10 && saved[0]<=custom)
+              memcpy(lighting,saved,10);
+            if(files && gVideoStorageReady && prefs.getBytesLength("lfClip")==sizeof(Clip)) {
+              Clip c{};
+              if(prefs.getBytes("lfClip",&c,sizeof c)==sizeof c && c.valid()){
+                File f=FFat.open(slots[c.slot],FILE_READ);
+                if(f && f.size()==c.bytes()) current=c;
+                f.close();
+              }
+            }
+            publish(nullptr,0,0);
+            auto *c=service->createCharacteristic(uuid,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|
+                     NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::NOTIFY);
+            if(c) c->setCallbacks(&callbacks);
+          }
+          static void cancel() {
+            if(staging) staging.close();
+            if(incoming.valid()) FFat.remove(slots[incoming.slot]);
+            incoming=Clip{};
+            received=0;
+          }
+          static void expire() {
+            if(incoming.valid() && (!deviceConnected || millis()-lastPacket>30000UL)) cancel();
+          }
+          static uint8_t command(const uint8_t *p,size_t n) {
+            if(n<3) return 1;
+            if(p[0]==5) { cancel(); return 0; }
+            if(bleIsOtaBusy()) return 2;
+            if(p[0]==1) {
+              if(n!=13 || p[3]>custom) return 1;
+              if(getPrefs().putBytes("lfPalette",p+3,10)!=10) return 4;
+              portENTER_CRITICAL(&mux);
+              memcpy(lighting,p+3,10);
+              portEXIT_CRITICAL(&mux);
+              requestDisplayRefresh();
+              return 0;
+            }
+            if(!files || !gVideoStorageReady) return 3;
+            lastPacket=millis();
+            if(p[0]==2) {
+              if(n!=11) return 1;
+              Clip c{uint8_t(current.slot^1),p[3],p[4],0,uint16_t(p[5]|(uint16_t(p[6])<<8)),0x534C};
+              if(!c.valid()) return 1;
+              cancel();
+              const char *path=slots[c.slot];
+              if(FFat.exists(path) && !FFat.remove(path)) return 4;
+              if(FFat.freeBytes()<c.bytes()+16384u) return 5;
+              staging=FFat.open(path, FILE_WRITE);
+              if(!staging) return 4;
+              incoming=c;
+              expectedCRC=read32(p+7);
+              return 0;
+            }
+            if(!staging || !incoming.valid()) return 6;
+            if(p[0]==3) {
+              if(n<=7 || read32(p+3)!=received || received+n-7>incoming.bytes()) return 6;
+              if(staging.write(p+7,n-7)!=n-7) { cancel(); return 4; }
+              received+=n-7;
+              return 0;
+            }
+            if(p[0]!=4 || n!=3 || received!=incoming.bytes()) return 6;
+            staging.close();
+            File f=FFat.open(slots[incoming.slot],FILE_READ);
+            if(!f || f.size()!=received) { f.close(); cancel(); return 4; }
+            uint32_t crc=0xffffffffu, left=received;
+            uint8_t block[256];
+            while(left) {
+              size_t take=left>sizeof block ? sizeof block : left;
+              if(f.read(block,take)!=take) break;
+              crc=crcUpdate(crc,block,take);
+              left-=take;
+              if(!(left%16384)) vTaskDelay(1);
+            }
+            f.close();
+            if(left || (~crc)!=expectedCRC) { cancel(); return 7; }
+            // The previous slot remains active until complete readback and NVS commit.
+            if(getPrefs().putBytes("lfClip",&incoming,sizeof incoming)!=sizeof incoming) { cancel(); return 4; }
+            xSemaphoreTake(files,portMAX_DELAY);
+            current=incoming;
+            xSemaphoreGive(files);
+            incoming=Clip{};
+            requestDisplayRefresh();
+            return 0;
+          }
+          static void handle(const BleWorkItem& item) {
+            const uint8_t *p=item.data;
+            uint8_t rc=command(p,item.length);
+            publish(item.characteristic,uint16_t(p[1])|(uint16_t(p[2])<<8),rc);
+          }
+          // Palette 0 follows the original ten-second cycle. Other choices animate
+          // continuously without rotating to a different set of colours.
+          static bool lockedPalette() {
+            uint8_t v[10];
+            portENTER_CRITICAL(&mux);
+            memcpy(v,lighting,10);
+            portEXIT_CRITICAL(&mux);
+            static uint8_t last[10]={};
+            if(!auroraModeEnabled || !v[0]) { last[0]=0; return false; }
+            if(!memcmp(last,v,10)) return true;
+            memcpy(last,v,10);
+            static const uint32_t shades[8][3]={
+              {0x00250A,0x00DB42,0xA9FF80}, {0x030068,0x006BFF,0x60DFFF},
+              {0x28005A,0x9200FF,0xE6ABFF}, {0x350004,0xFF0000,0xFF5555},
+              {0x4E0900,0xFF6100,0xFFB639}, {0x5B4000,0xFFDF00,0xFFFF7A},
+              {0x51002F,0xFF168F,0xFFACDA}, {0x00283D,0x00CADA,0xA1FFFF}
+            };
+            if(v[0]<=6) currentPalette=palettes[v[0]-1];
+            else {
+              CRGB a(v[1],v[2],v[3]),b(v[4],v[5],v[6]),c(v[7],v[8],v[9]);
+              if(v[0]<custom) {
+                const auto &s=shades[v[0]-7];
+                a=CRGB(s[0]); b=CRGB(s[1]); c=CRGB(s[2]);
+              }
+              currentPalette=CRGBPalette16(a,b,c,a);
+            }
+            facePlasmaDirty=true;
+            return true;
+          }
+          static bool restart=true;
+          static void draw() {
+            static uint8_t pixels[4096];
+            static uint32_t tick=0;
+            static int frame=-1,slot=-1;
+            if(!files || xSemaphoreTake(files,portMAX_DELAY)!=pdTRUE) return;
+            const Clip c=current;
+            uint32_t now=millis();
+            if(!c.valid()) { xSemaphoreGive(files); dma_display->setCursor(2,18);
+              dma_display->setTextColor(0xffff); dma_display->print("Send a clip"); return; }
+            if(restart || slot!=c.slot) { slot=c.slot; tick=now; frame=-1; restart=false; }
+            int next=int((uint64_t(now-tick)*c.fps/1000u)%c.frames);
+            if(next!=frame) {
+              File f=FFat.open(slots[c.slot],FILE_READ);
+              bool ok=f && f.seek(next*c.stride()) && f.read(pixels,c.stride())==c.stride();
+              f.close();
+              frame=ok?next:-1;
+            }
+            xSemaphoreGive(files);
+            if(frame<0) return;
+            for(int y=0;y<32;y++) for(int x=0;x<128;x++) {
+              int pos=c.layout==2 ? y*128+x : y*64+((c.layout==1 && x>=64)?127-x:(x%64));
+              uint8_t q=pixels[pos];
+              drawPixelRgbFast(x,y,(q>>5)*255/7,((q>>2)&7)*255/7,(q&3)*85);
+            }
+          }
+          } // Studio
+          '''
+          )
+          Path("platformio.ini").write_text(r'''; PlatformIO Project Configuration File
+          ;
+          ;   Build options: build flags, source filter
+          ;   Upload options: custom upload port, speed and extra flags
+          ;   Library options: dependencies, extra library storages
+          ;   Advanced options: extra scripting
+          ;
+          ; Please visit documentation for the other options and examples
+          ; https://docs.platformio.org/page/projectconf.html
+
+          [platformio]
+          default_envs = adafruit_matrixportal_esp32s3
+          description = LumiFur HUB75 Protogen Controller Software
+
+          [env]
+          build_flags = 
+          	-DFIRMWARE_VERSION=\"5.1.0\"
+          	-DDEVICE_MODEL=\"mps3\"
+          	-DAPP_COMPAT_VERSION=\"14.1.0\"
+          	-DBUILD_DATE=__DATE__
+          	-DBUILD_TIME=__TIME__
+          	-DCONFIG_BT_NIMBLE_PINNED_TO_CORE=1
+          check_flags =
+          	cppcheck: --inline-suppr --enable=warning,style,performance,portability --suppress=*:*/.pio/libdeps/*
+          check_skip_packages = yes
+
+          [env:dev]
+          platform = espressif32@6.10.0
+          board = adafruit_matrixportal_esp32s3
+          framework = arduino
+          monitor_speed = 115200
+          board_build.filesystem = fatfs
+          extra_scripts = pre:tools/platformio/prepare_video_assets.py
+          lib_deps = 
+          	adafruit/Adafruit GFX Library@^1.12.0
+          	adafruit/Adafruit NeoPixel@^1.12.5
+          	adafruit/Adafruit LIS3DH@^1.3.0
+          	adafruit/Adafruit APDS9960 Library@^1.3.0
+          	h2zero/NimBLE-Arduino@^2.2.3
+          	mrfaptastic/ESP32 HUB75 LED MATRIX PANEL DMA Display@^3.0.12
+          	fastled/FastLED@^3.9.14
+          	adafruit/Adafruit PixelDust@^1.1.3
+          build_type = debug
+          build_flags = 
+          	${env:adafruit_matrixportal_esp32s3.build_flags}
+              -Og
+              -g3
+          monitor_filters = 
+          	default
+          	esp32_exception_decoder
+
+          [env:esp32]
+          platform = espressif32@6.10.0
+          board = esp32dev
+          framework = arduino
+          lib_deps = 
+          	adafruit/Adafruit GFX Library@^1.11.11
+          	adafruit/Adafruit NeoPixel@^1.12.4
+          	adafruit/Adafruit LIS3DH@^1.3.0
+          	adafruit/Adafruit APDS9960 Library@^1.3.0
+          	h2zero/NimBLE-Arduino@^2.2.3
+          	mrfaptastic/ESP32 HUB75 LED MATRIX PANEL DMA Display@^3.0.12
+          	fastled/FastLED@^3.9.14
+          	adafruit/Adafruit PixelDust@^1.1.3
+          	adafruit/Adafruit Protomatter@^1.7.0
+
+          [env:esp32idf]
+          framework = 
+          	arduino
+          	espidf
+          lib_deps = 
+          	adafruit/Adafruit GFX Library@^1.12.0
+          	adafruit/Adafruit NeoPixel@^1.12.5
+          	adafruit/Adafruit LIS3DH@^1.3.0
+          	adafruit/Adafruit APDS9960 Library@^1.3.0
+          	h2zero/NimBLE-Arduino@^2.2.3
+          	mrfaptastic/ESP32 HUB75 LED MATRIX PANEL DMA Display@^3.0.12
+          	fastled/FastLED@^3.9.14
+          	adafruit/Adafruit PixelDust@^1.1.3
+
+          [env:adafruit_matrixportal_esp32s3]
+          platform = espressif32@6.10.0
+          board = adafruit_matrixportal_esp32s3
+          framework = arduino
+          monitor_speed = 115200
+          board_build.filesystem = fatfs
+          extra_scripts = pre:tools/platformio/prepare_video_assets.py
+          monitor_dtr = 0
+          monitor_rts = 0
+          lib_deps = 
+          	adafruit/Adafruit GFX Library@^1.12.0
+          	adafruit/Adafruit NeoPixel@^1.12.5
+          	adafruit/Adafruit LIS3DH@^1.3.0
+          	adafruit/Adafruit APDS9960 Library@^1.3.0
+          	h2zero/NimBLE-Arduino@^2.2.3
+          	mrfaptastic/ESP32 HUB75 LED MATRIX PANEL DMA Display@^3.0.12
+          	fastled/FastLED@^3.9.14
+          	adafruit/Adafruit PixelDust@^1.1.3
+          build_flags = 
+          	${env.build_flags}
+          	-O2
+          	-DARDUINO_USB_MODE=1
+          	-DARDUINO_USB_CDC_ON_BOOT=1
+          upload_protocol = esptool
+          ;upload_flags =
+          ;  --before=default_reset
+          ;  --after=hard_reset
+          monitor_filters = 
+
+
+          [env:adafruit_matrixportal_esp32s3_waveshare] ;MatrixPortal ESP32-S3 with Waveshare Displays
+          platform = espressif32@6.10.0
+          board = adafruit_matrixportal_esp32s3
+          framework = arduino
+          monitor_speed = 115200
+          board_build.filesystem = fatfs
+          extra_scripts = pre:tools/platformio/prepare_video_assets.py
+          monitor_dtr = 0
+          monitor_rts = 0
+          lib_deps = 
+          	adafruit/Adafruit GFX Library@^1.12.0
+          	adafruit/Adafruit NeoPixel@^1.12.5
+          	adafruit/Adafruit LIS3DH@^1.3.0
+          	adafruit/Adafruit APDS9960 Library@^1.3.0
+          	h2zero/NimBLE-Arduino@^2.2.3
+          	mrfaptastic/ESP32 HUB75 LED MATRIX PANEL DMA Display@^3.0.12
+          	fastled/FastLED@^3.9.14
+          	adafruit/Adafruit PixelDust@^1.1.3
+          build_flags = 
+          	${env.build_flags}
+          	-O2
+          	-DARDUINO_USB_MODE=1
+          	-DARDUINO_USB_CDC_ON_BOOT=1
+          	-DARDUINO_ADAFRUIT_MATRIXPORTAL_ESP32S3_Waveshare ;Defines board name for deviceconfig files without requiring a custom PIO environment
+          upload_protocol = esptool
+          ;upload_flags =
+          ;  --before=default_reset
+          ;  --after=hard_reset
+          monitor_filters = 
+
+
+          [env:dev-fast]
+          extends = env:adafruit_matrixportal_esp32s3
+          build_type = debug
+          build_unflags =
+          	-O2
+          build_flags =
+          	${env:adafruit_matrixportal_esp32s3.build_flags}
+          	-Og
+          	-g3
+
+          [env:adafruit_metro_esp32s3]
+          board = adafruit_metro_esp32s3
+          platform = espressif32@6.10.0
+          framework = arduino
+          lib_deps = 
+          	adafruit/Adafruit GFX Library@^1.11.11
+          	adafruit/Adafruit NeoPixel@^1.12.4
+          	adafruit/Adafruit LIS3DH@^1.3.0
+          	adafruit/Adafruit APDS9960 Library@^1.3.0
+          	h2zero/NimBLE-Arduino@^2.2.3
+          	mrfaptastic/ESP32 HUB75 LED MATRIX PANEL DMA Display@^3.0.12
+          	fastled/FastLED@^3.9.14
+          	adafruit/Adafruit PixelDust@^1.1.3
+
+          [env:codeql]
+          platform = native
+          test_framework = googletest
+          lib_deps = 
+          	googletest@1.11.0
+          	adafruit/Adafruit PixelDust@^1.1.3
+          lib_extra_dirs = 
+          	${env.lib_extra_dirs}
+          	../common/test_libs
+          	./test_libs
+          build_flags = 
+          	${env.build_flags} -std=gnu++11 -g --coverage -lgcov -ftest-coverage
+          	-fprofile-arcs
+          lib_compat_mode = off
+          debug_test = *
+
+          [env:native2]
+          platform = native
+          test_framework = unity
+          lib_compat_mode = off
+          test_build_src = true
+          build_src_filter =
+          	-<*>
+          	+<core/AnimationState.cpp>
+          	+<core/ColorParser.cpp>
+          	+<core/ScrollState.cpp>
+          	+<core/video/MonoVideoCodec.cpp>
+          	+<core/mic/mic_math.cpp>
+          	+<core/mouth/MouthMorph.cpp>
+          build_flags = 
+          	-lgcov
+          	--coverage
+          	-DUNITY_CONFIG_DIR=./unity
+          platform_packages = 
+          lib_deps =
+          extra_scripts = tools/platformio/test_coverage.py
+
+          [env:native2_windows]
+          extends = env:native2
+          build_flags = 
+          	${env:native2.build_flags}
+          	-mconsole
+          '''
+          )
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the MatrixPortal S3 firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/pio"
+          "$RUNNER_TEMP/pio/bin/pip" install platformio==6.1.18
+          "$RUNNER_TEMP/pio/bin/platformio" run -e adafruit_matrixportal_esp32s3
+          cp .pio/build/adafruit_matrixportal_esp32s3/firmware.bin Studio-MatrixPortal-S3.bin
+          git add -N -f src/app/Studio.h
+          git diff -- src platformio.ini > Controller.patch
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MatrixPortal-Studio
+          path: |
+            Studio-MatrixPortal-S3.bin
+            Controller.patch
+            LICENSE
+          if-no-files-found: error
+          retention-days: 14
